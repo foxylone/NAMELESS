@@ -1,0 +1,54 @@
+name: Build Debug APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Unzip project
+        run: |
+          ZIP_FILE=$(find . -maxdepth 1 -type f -name "*.zip" | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "Error: No .zip file found in repository root."
+            exit 1
+          fi
+          mkdir -p project_src
+          unzip -o "$ZIP_FILE" -d project_src
+          ROOT_FILE=$(find project_src -maxdepth 3 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) ! -path "*__MACOSX*" | head -n 1)
+          if [ -z "$ROOT_FILE" ]; then
+            echo "Error: Could not find settings.gradle or settings.gradle.kts in $ZIP_FILE"
+            exit 1
+          fi
+          echo "PROJ_DIR=$(dirname "$ROOT_FILE")" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build Debug APK
+        run: |
+          cd "$PROJ_DIR"
+          if [ -f "./gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug
+          else
+            gradle assembleDebug
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mcu-canon-debug-apk
+          path: ${{ env.PROJ_DIR }}/app/build/outputs/apk/debug/*.apk
