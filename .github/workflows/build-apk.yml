@@ -14,19 +14,44 @@ jobs:
 
       - name: Unzip project
         run: |
-          ZIP_FILE=$(find . -maxdepth 1 -type f -name "*.zip" | head -n 1)
+          ZIP_FILE=$(find . -type f -iname "*.zip" ! -path "./.git/*" | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
-            echo "Error: No .zip file found in repository root."
+            echo "Error: No .zip file found in repository."
+            ls -la
             exit 1
           fi
+          echo "Found ZIP: $ZIP_FILE"
+          rm -rf project_src
           mkdir -p project_src
-          unzip -o "$ZIP_FILE" -d project_src
-          ROOT_FILE=$(find project_src -maxdepth 3 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) ! -path "*__MACOSX*" | head -n 1)
+          python3 - <<'PY' "$ZIP_FILE"
+          import os, sys, zipfile
+          out_dir = os.path.abspath("project_src")
+          os.makedirs(out_dir, exist_ok=True)
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              for info in zf.infolist():
+                  name = info.filename.replace("\\", "/").lstrip("/")
+                  if not name or "__MACOSX" in name.split("/"):
+                      continue
+                  target = os.path.abspath(os.path.join(out_dir, name))
+                  if os.path.commonpath([out_dir, target]) != out_dir:
+                      continue
+                  if name.endswith("/"):
+                      os.makedirs(target, exist_ok=True)
+                  else:
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(info) as src, open(target, "wb") as dst:
+                          dst.write(src.read())
+          PY
+          echo "Extracted structure:"
+          find project_src -maxdepth 4 | sort
+          ROOT_FILE=$(find project_src \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
           if [ -z "$ROOT_FILE" ]; then
             echo "Error: Could not find settings.gradle or settings.gradle.kts in $ZIP_FILE"
             exit 1
           fi
-          echo "PROJ_DIR=$(dirname "$ROOT_FILE")" >> "$GITHUB_ENV"
+          PROJ_DIR=$(dirname "$ROOT_FILE")
+          echo "Detected project root: $PROJ_DIR"
+          echo "PROJ_DIR=$PROJ_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Java 17
         uses: actions/setup-java@v6
@@ -34,18 +59,29 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Ensure Android SDK 35
+        run: |
+          rm -f "$PROJ_DIR/local.properties"
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            if [ ! -d "$SDK_DIR/platforms/android-35" ] || [ ! -d "$SDK_DIR/build-tools/35.0.0" ]; then
+              "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+            fi
+          fi
 
       - name: Build Debug APK
         run: |
           cd "$PROJ_DIR"
-          if [ -f "./gradlew" ]; then
-            chmod +x gradlew
-            ./gradlew assembleDebug
-          else
-            gradle assembleDebug
-          fi
+          gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
