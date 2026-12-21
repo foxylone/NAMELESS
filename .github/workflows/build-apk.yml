@@ -16,8 +16,7 @@ jobs:
         run: |
           ZIP_FILE=$(find . -type f -iname "*.zip" ! -path "./.git/*" | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
-            echo "Error: No .zip file found in repository."
-            ls -la
+            echo "::error::No .zip file found in repository."
             exit 1
           fi
           echo "Found ZIP: $ZIP_FILE"
@@ -68,6 +67,13 @@ jobs:
               nums = [int(x) for x in re.findall(r"\d+", v)]
               return tuple((nums + [0, 0, 0])[:3])
 
+          gradle_files = []
+          for r, dirs, files in os.walk(proj_dir):
+              dirs[:] = [d for d in sorted(dirs) if d not in (".gradle", "build")]
+              for fn in sorted(files):
+                  if fn in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"):
+                      gradle_files.append(os.path.join(r, fn))
+
           # 1. Read wrapper version (if present)
           wrapper_ver = None
           wp = os.path.join(proj_dir, "gradle", "wrapper", "gradle-wrapper.properties")
@@ -78,16 +84,10 @@ jobs:
 
           # 2. Read AGP version from Gradle files or libs.versions.toml
           agp_ver = None
-          candidates = [
-              os.path.join(proj_dir, "build.gradle"),
-              os.path.join(proj_dir, "build.gradle.kts"),
-              os.path.join(proj_dir, "settings.gradle"),
-              os.path.join(proj_dir, "settings.gradle.kts"),
-          ]
-          for path in candidates:
+          for path in gradle_files:
               txt = read_text(path)
               for pat in (
-                  r"""com\.android\.(?:application|library)['"]?\)?\s+version\s*\(?\s*['"]([0-9]+\.[0-9]+(?:\.[0-9]+)?)['"]""",
+                  r"""com\.android\.(?:application|library)['"]?\)?(?:\s+|\.)version\s*\(?\s*['"]([0-9]+\.[0-9]+(?:\.[0-9]+)?)['"]""",
                   r"""com\.android\.tools\.build:gradle:([0-9]+\.[0-9]+(?:\.[0-9]+)?)""",
               ):
                   m = re.search(pat, txt)
@@ -145,22 +145,23 @@ jobs:
           if not gradle_ver:
               gradle_ver = wrapper_ver or "8.13"
 
-          # 3. Detect compileSdk and buildToolsVersion
+          # 3. Detect compileSdk, buildToolsVersion, and Java version
           compile_sdk = 35
           build_tools = None
-          for r, _, files in os.walk(proj_dir):
-              for fn in ("build.gradle", "build.gradle.kts"):
-                  if fn in files:
-                      txt = read_text(os.path.join(r, fn))
-                      m_sdk = re.search(r"compileSdk(?:Version)?\s*(?:=\s*)?(\d+)", txt)
-                      if m_sdk:
-                          compile_sdk = max(compile_sdk, int(m_sdk.group(1)))
-                      m_rel = re.search(r"release\((\d+)\)", txt)
-                      if m_rel:
-                          compile_sdk = max(compile_sdk, int(m_rel.group(1)))
-                      m_bt = re.search(r"""buildToolsVersion\s*(?:=\s*)?['"]([0-9]+\.[0-9]+\.[0-9]+)['"]""", txt)
-                      if m_bt:
-                          build_tools = m_bt.group(1)
+          java_ver = "17"
+          for path in gradle_files:
+              txt = read_text(path)
+              m_sdk = re.search(r"compileSdk(?:Version)?\s*(?:=\s*)?(\d+)", txt)
+              if m_sdk:
+                  compile_sdk = max(compile_sdk, int(m_sdk.group(1)))
+              m_rel = re.search(r"release\((\d+)\)", txt)
+              if m_rel:
+                  compile_sdk = max(compile_sdk, int(m_rel.group(1)))
+              m_bt = re.search(r"""buildToolsVersion\s*(?:=\s*)?['"]([0-9]+\.[0-9]+\.[0-9]+)['"]""", txt)
+              if m_bt:
+                  build_tools = m_bt.group(1)
+              if re.search(r"""VERSION_21|jvmToolchain\(\s*21\s*\)|jvmTarget\s*(?:=\s*)?['"]21['"]""", txt):
+                  java_ver = "21"
 
           if not build_tools:
               if (agp_ver and ver_tuple(agp_ver)[0] >= 9) or compile_sdk >= 36:
@@ -169,24 +170,27 @@ jobs:
                   build_tools = "35.0.0"
 
           rel_proj = os.path.relpath(proj_dir, os.getcwd())
-          print(f"Detected project root: {rel_proj}")
-          print(f"Detected AGP: {agp_ver or 'none'} | Wrapper: {wrapper_ver or 'none'} -> Using Gradle: {gradle_ver}")
-          print(f"Detected compileSdk: {compile_sdk} | build-tools: {build_tools}")
+          print(f"Project root: {rel_proj}")
+          print(f"AGP: {agp_ver or 'none'} | Wrapper: {wrapper_ver or 'none'} -> Gradle: {gradle_ver}")
+          print(f"Java: {java_ver} | compileSdk: {compile_sdk} | build-tools: {build_tools}")
 
           gh_env = os.environ.get("GITHUB_ENV")
           if gh_env:
               with open(gh_env, "a", encoding="utf-8") as f:
                   f.write(f"PROJ_DIR={rel_proj}\n")
                   f.write(f"GRADLE_VER={gradle_ver}\n")
+                  f.write(f"JAVA_VER={java_ver}\n")
                   f.write(f"COMPILE_SDK={compile_sdk}\n")
                   f.write(f"BUILD_TOOLS={build_tools}\n")
+                  f.write(f"DETECTED_AGP={agp_ver or 'none'}\n")
+                  f.write(f"DETECTED_WRAPPER={wrapper_ver or 'none'}\n")
           PY
 
-      - name: Set up Java 17
+      - name: Set up Java
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: ${{ env.JAVA_VER }}
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
@@ -214,11 +218,73 @@ jobs:
             fi
           fi
 
-      - name: Build Debug APK
+      - name: Build Debug APK (auto-retry Gradle version)
         run: |
           cd "$PROJ_DIR"
-          gradle --version
-          gradle assembleDebug --no-daemon --stacktrace
+          GRADLE_BIN="$(command -v gradle)"
+          CURRENT_VER="$GRADLE_VER"
+          set +e
+          for ATTEMPT in 1 2 3; do
+            echo "=== Attempt $ATTEMPT using $("$GRADLE_BIN" --version | grep '^Gradle ') ==="
+            "$GRADLE_BIN" assembleDebug --no-daemon --stacktrace > build.log 2>&1
+            RC=$?
+            cat build.log
+            if [ "$RC" -eq 0 ]; then
+              exit 0
+            fi
+            REQ_VER=$(python3 - <<'PY2'
+          import re
+          txt = open("build.log", encoding="utf-8", errors="ignore").read()
+          pats = [
+              r"Minimum supported Gradle version is\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
+              r"requires Gradle(?:\s+version)?\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
+              r"Gradle(?:\s+version)?\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s+or\s+(?:higher|newer|later)",
+              r"incompatible with.*?(?:use|upgrade to)\s+Gradle\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
+          ]
+          for p in pats:
+              m = re.search(p, txt, re.I)
+              if m:
+                  print(m.group(1))
+                  break
+          PY2
+            )
+            if [ -n "$REQ_VER" ] && [ "$REQ_VER" != "$CURRENT_VER" ] && [ "$ATTEMPT" -lt 3 ]; then
+              echo "Switching Gradle from $CURRENT_VER to $REQ_VER and retrying..."
+              rm -rf /tmp/gradle-auto && mkdir -p /tmp/gradle-auto
+              FOUND=""
+              for CAND in "$REQ_VER" "${REQ_VER}.0" "${REQ_VER}.1"; do
+                URL="https://services.gradle.org/distributions/gradle-${CAND}-bin.zip"
+                if curl -fsSL "$URL" -o /tmp/gradle-auto/gradle.zip; then
+                  FOUND="$CAND"
+                  break
+                fi
+              done
+              if [ -n "$FOUND" ]; then
+                unzip -q /tmp/gradle-auto/gradle.zip -d /tmp/gradle-auto
+                GRADLE_BIN="/tmp/gradle-auto/gradle-${FOUND}/bin/gradle"
+                CURRENT_VER="$FOUND"
+                continue
+              fi
+            fi
+            break
+          done
+
+          {
+            echo "### Build Debug APK failed"
+            echo "- **AGP detected:** \`$DETECTED_AGP\`"
+            echo "- **Wrapper detected:** \`$DETECTED_WRAPPER\`"
+            echo "- **Gradle tried:** \`$CURRENT_VER\`"
+            echo "- **Java:** \`$JAVA_VER\` | **compileSdk:** \`$COMPILE_SDK\` | **build-tools:** \`$BUILD_TOOLS\`"
+            echo ""
+            echo "#### Error excerpt"
+            echo '```text'
+            grep -nE -A 12 'FAILURE:|What went wrong:|Minimum supported Gradle|requires Gradle|Incompatible|Unsupported class file|AAPT: error' build.log | head -n 60 || tail -n 50 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          SUMMARY_ERR=$(grep -E -A 4 'What went wrong:|Minimum supported Gradle|requires Gradle|Unsupported class file|AAPT: error' build.log | head -n 8 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g' | cut -c1-450)
+          echo "::error::${SUMMARY_ERR:-Build failed - open Summary tab for error excerpt}"
+          exit "$RC"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
