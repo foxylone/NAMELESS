@@ -12,7 +12,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Unzip project
+      - name: Unzip project and detect versions
         run: |
           ZIP_FILE=$(find . -type f -iname "*.zip" ! -path "./.git/*" | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
@@ -24,7 +24,8 @@ jobs:
           rm -rf project_src
           mkdir -p project_src
           python3 - <<'PY' "$ZIP_FILE"
-          import os, sys, zipfile
+          import os, re, sys, zipfile
+
           out_dir = os.path.abspath("project_src")
           os.makedirs(out_dir, exist_ok=True)
           with zipfile.ZipFile(sys.argv[1], "r") as zf:
@@ -41,17 +42,145 @@ jobs:
                       os.makedirs(os.path.dirname(target), exist_ok=True)
                       with zf.open(info) as src, open(target, "wb") as dst:
                           dst.write(src.read())
+
+          root_file = None
+          for r, dirs, files in os.walk(out_dir):
+              dirs.sort()
+              for candidate in ("settings.gradle", "settings.gradle.kts"):
+                  if candidate in files:
+                      root_file = os.path.join(r, candidate)
+                      break
+              if root_file:
+                  break
+          if not root_file:
+              sys.exit("Error: Could not find settings.gradle or settings.gradle.kts in ZIP.")
+
+          proj_dir = os.path.dirname(root_file)
+
+          def read_text(path):
+              try:
+                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                      return f.read()
+              except OSError:
+                  return ""
+
+          def ver_tuple(v):
+              nums = [int(x) for x in re.findall(r"\d+", v)]
+              return tuple((nums + [0, 0, 0])[:3])
+
+          # 1. Read wrapper version (if present)
+          wrapper_ver = None
+          wp = os.path.join(proj_dir, "gradle", "wrapper", "gradle-wrapper.properties")
+          if os.path.isfile(wp):
+              m = re.search(r"gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:bin|all)\.zip", read_text(wp))
+              if m:
+                  wrapper_ver = m.group(1)
+
+          # 2. Read AGP version from Gradle files or libs.versions.toml
+          agp_ver = None
+          candidates = [
+              os.path.join(proj_dir, "build.gradle"),
+              os.path.join(proj_dir, "build.gradle.kts"),
+              os.path.join(proj_dir, "settings.gradle"),
+              os.path.join(proj_dir, "settings.gradle.kts"),
+          ]
+          for path in candidates:
+              txt = read_text(path)
+              for pat in (
+                  r"""com\.android\.(?:application|library)['"]?\)?\s+version\s*\(?\s*['"]([0-9]+\.[0-9]+(?:\.[0-9]+)?)['"]""",
+                  r"""com\.android\.tools\.build:gradle:([0-9]+\.[0-9]+(?:\.[0-9]+)?)""",
+              ):
+                  m = re.search(pat, txt)
+                  if m:
+                      agp_ver = m.group(1)
+                      break
+              if agp_ver:
+                  break
+
+          toml_path = os.path.join(proj_dir, "gradle", "libs.versions.toml")
+          if not agp_ver and os.path.isfile(toml_path):
+              txt = read_text(toml_path)
+              m_ref = re.search(r"""com\.android\.(?:application|library)[^\n]*version\.ref\s*=\s*['"]([^'"]+)['"]""", txt)
+              if m_ref:
+                  key = re.escape(m_ref.group(1))
+                  m_val = re.search(rf"""(?m)^\s*{key}\s*=\s*['"]([0-9]+\.[0-9]+(?:\.[0-9]+)?)['"]""", txt)
+                  if m_val:
+                      agp_ver = m_val.group(1)
+              if not agp_ver:
+                  m_dir = re.search(r"""com\.android\.(?:application|library)[^\n]*version\s*=\s*['"]([0-9]+\.[0-9]+(?:\.[0-9]+)?)['"]""", txt)
+                  if m_dir:
+                      agp_ver = m_dir.group(1)
+              if not agp_ver:
+                  m_agp = re.search(r"""(?m)^\s*agp\s*=\s*['"]([0-9]+\.[0-9]+(?:\.[0-9]+)?)['"]""", txt)
+                  if m_agp:
+                      agp_ver = m_agp.group(1)
+
+          agp_to_gradle = {
+              (9, 5): "9.6.0",
+              (9, 4): "9.6.0",
+              (9, 3): "9.5.0",
+              (9, 2): "9.4.1",
+              (9, 1): "9.3.1",
+              (9, 0): "9.1.0",
+              (8, 13): "8.13",
+              (8, 12): "8.13",
+              (8, 11): "8.13",
+              (8, 10): "8.11.1",
+              (8, 9): "8.11.1",
+              (8, 8): "8.10.2",
+              (8, 7): "8.9",
+          }
+
+          gradle_ver = None
+          if agp_ver:
+              maj, minr, _ = ver_tuple(agp_ver)
+              min_req = agp_to_gradle.get((maj, minr))
+              if not min_req and maj >= 9:
+                  min_req = "9.6.0"
+              if min_req:
+                  if wrapper_ver and ver_tuple(wrapper_ver)[0] == ver_tuple(min_req)[0] and ver_tuple(wrapper_ver) >= ver_tuple(min_req):
+                      gradle_ver = wrapper_ver
+                  else:
+                      gradle_ver = min_req
+          if not gradle_ver:
+              gradle_ver = wrapper_ver or "8.13"
+
+          # 3. Detect compileSdk and buildToolsVersion
+          compile_sdk = 35
+          build_tools = None
+          for r, _, files in os.walk(proj_dir):
+              for fn in ("build.gradle", "build.gradle.kts"):
+                  if fn in files:
+                      txt = read_text(os.path.join(r, fn))
+                      m_sdk = re.search(r"compileSdk(?:Version)?\s*(?:=\s*)?(\d+)", txt)
+                      if m_sdk:
+                          compile_sdk = max(compile_sdk, int(m_sdk.group(1)))
+                      m_rel = re.search(r"release\((\d+)\)", txt)
+                      if m_rel:
+                          compile_sdk = max(compile_sdk, int(m_rel.group(1)))
+                      m_bt = re.search(r"""buildToolsVersion\s*(?:=\s*)?['"]([0-9]+\.[0-9]+\.[0-9]+)['"]""", txt)
+                      if m_bt:
+                          build_tools = m_bt.group(1)
+
+          if not build_tools:
+              if (agp_ver and ver_tuple(agp_ver)[0] >= 9) or compile_sdk >= 36:
+                  build_tools = "36.0.0"
+              else:
+                  build_tools = "35.0.0"
+
+          rel_proj = os.path.relpath(proj_dir, os.getcwd())
+          print(f"Detected project root: {rel_proj}")
+          print(f"Detected AGP: {agp_ver or 'none'} | Wrapper: {wrapper_ver or 'none'} -> Using Gradle: {gradle_ver}")
+          print(f"Detected compileSdk: {compile_sdk} | build-tools: {build_tools}")
+
+          gh_env = os.environ.get("GITHUB_ENV")
+          if gh_env:
+              with open(gh_env, "a", encoding="utf-8") as f:
+                  f.write(f"PROJ_DIR={rel_proj}\n")
+                  f.write(f"GRADLE_VER={gradle_ver}\n")
+                  f.write(f"COMPILE_SDK={compile_sdk}\n")
+                  f.write(f"BUILD_TOOLS={build_tools}\n")
           PY
-          echo "Extracted structure:"
-          find project_src -maxdepth 4 | sort
-          ROOT_FILE=$(find project_src \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
-          if [ -z "$ROOT_FILE" ]; then
-            echo "Error: Could not find settings.gradle or settings.gradle.kts in $ZIP_FILE"
-            exit 1
-          fi
-          PROJ_DIR=$(dirname "$ROOT_FILE")
-          echo "Detected project root: $PROJ_DIR"
-          echo "PROJ_DIR=$PROJ_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Java 17
         uses: actions/setup-java@v6
@@ -59,12 +188,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.9'
+          gradle-version: ${{ env.GRADLE_VER }}
 
-      - name: Ensure Android SDK 35
+      - name: Ensure Android SDK
         run: |
           rm -f "$PROJ_DIR/local.properties"
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -73,14 +202,22 @@ jobs:
           SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
           if [ -x "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-            if [ ! -d "$SDK_DIR/platforms/android-35" ] || [ ! -d "$SDK_DIR/build-tools/35.0.0" ]; then
-              "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+            PACKAGES=""
+            if [ ! -d "$SDK_DIR/platforms/android-$COMPILE_SDK" ]; then
+              PACKAGES="$PACKAGES platforms;android-$COMPILE_SDK"
+            fi
+            if [ ! -d "$SDK_DIR/build-tools/$BUILD_TOOLS" ]; then
+              PACKAGES="$PACKAGES build-tools;$BUILD_TOOLS"
+            fi
+            if [ -n "$PACKAGES" ]; then
+              "$SDKMANAGER" $PACKAGES
             fi
           fi
 
       - name: Build Debug APK
         run: |
           cd "$PROJ_DIR"
+          gradle --version
           gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK artifact
